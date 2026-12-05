@@ -59,7 +59,7 @@ class SlacPushClient:
     def __init__(
         self,
         get_iot_token: Callable[[], str],
-        on_properties_pushed: Callable[[str, dict], None],
+        on_properties_pushed: Callable[[str, dict, dict], None],
         on_bound: Callable[[bool], None] | None = None,
     ) -> None:
         self._get_iot_token = get_iot_token
@@ -240,8 +240,8 @@ class SlacPushClient:
         if "/thing/properties" in topic:
             parsed = _parse_properties_push(body)
             if parsed:
-                iot_id, items = parsed
-                self._call_in_loop(lambda: self._on_properties_pushed(iot_id, items))
+                iot_id, items, times = parsed
+                self._call_in_loop(lambda: self._on_properties_pushed(iot_id, items, times))
             return
 
         if "/thing/status" in topic or "/thing/events" in topic:
@@ -260,8 +260,8 @@ class SlacPushClient:
             pass  # 事件循环已关闭
 
 
-def _parse_properties_push(body: str) -> tuple[str, dict] | None:
-    """解析 thing.properties 推送 → (iot_id, {InfoN: {...}})
+def _parse_properties_push(body: str) -> tuple[str, dict, dict] | None:
+    """解析 thing.properties 推送 → (iot_id, {InfoN: {...}}, {InfoN: time})
 
     实测 payload：
     {"method":"thing.properties","params":{"iotId":"...","items":{
@@ -279,8 +279,15 @@ def _parse_properties_push(body: str) -> tuple[str, dict] | None:
     if not iot_id or not isinstance(raw_items, dict):
         return None
     parsed: dict[str, dict] = {}
+    times: dict[str, int] = {}
     for key, val in raw_items.items():
         if isinstance(val, dict) and "value" in val:
+            ts = val.get("time", val.get("timestamp"))
+            if ts is not None:
+                try:
+                    times[key] = int(ts)
+                except (TypeError, ValueError):
+                    pass
             inner = val.get("value")
             if isinstance(inner, str):
                 try:
@@ -292,4 +299,4 @@ def _parse_properties_push(body: str) -> tuple[str, dict] | None:
             parsed[key] = val
     if not parsed:
         return None
-    return iot_id, parsed
+    return iot_id, parsed, times

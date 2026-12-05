@@ -1,4 +1,6 @@
 import logging
+import time
+from datetime import datetime, timezone
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -236,11 +238,20 @@ class SlacClimate(CoordinatorEntity, ClimateEntity):
     @property
     def extra_state_attributes(self) -> dict:
         props = self._props
-        return {
+        coordinator: SlacCoordinator = self.coordinator
+        attrs = {
             "fresh_air": props.get("FreshAir", 0),
             "auxiliary_electricity": props.get("AuxiliaryElectricity", 0),
             "error_code": props.get("ErrorCode", 0),
         }
+        # 云端属性快照的最近上报时间：面板/遥控改动未上报时，这个时间会停住
+        report_ts = coordinator.property_times.get(self._iot_id, {}).get(self._unit_key)
+        if report_ts is not None:
+            attrs["last_cloud_report"] = datetime.fromtimestamp(
+                report_ts / 1000, tz=timezone.utc
+            ).isoformat()
+            attrs["cloud_report_age_seconds"] = max(0, int(time.time() - report_ts / 1000))
+        return attrs
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         coordinator: SlacCoordinator = self.coordinator

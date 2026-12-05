@@ -211,6 +211,9 @@ class SlacCoordinator(DataUpdateCoordinator):
         self.timing_scenes: list[dict] = []
         self.notice_config: dict = {}
         self._last_extras_refresh = 0.0
+        # 属性快照的云端上报时间（毫秒时间戳）：iot_id -> {InfoN: time}
+        # 面板/遥控改动不上报时这个时间会停住，实体属性里可据此看出快照有多旧
+        self.property_times: dict[str, dict[str, int]] = {}
 
     # ---------------- 长连接推送 ----------------
 
@@ -273,7 +276,7 @@ class SlacCoordinator(DataUpdateCoordinator):
                          int(new_interval.total_seconds()),
                          "已绑定" if self.push_bound else "未绑定")
 
-    def _handle_properties_push(self, iot_id: str, items: dict) -> None:
+    def _handle_properties_push(self, iot_id: str, items: dict, times: dict | None = None) -> None:
         """收到属性推送：立即合并进本地缓存并通知实体"""
         if not iot_id or not items:
             return
@@ -285,6 +288,8 @@ class SlacCoordinator(DataUpdateCoordinator):
             if isinstance(old, dict) and isinstance(val, dict):
                 merged[key] = {**old, **val}
         self.device_properties[iot_id] = merged
+        if times:
+            self.property_times.setdefault(iot_id, {}).update(times)
         _LOGGER.debug("推送合并属性 iot_id=%s keys=%s", iot_id, list(items.keys()))
         self.async_update_listeners()
 
@@ -296,6 +301,41 @@ class SlacCoordinator(DataUpdateCoordinator):
                 pass
             self.push_client = None
         self.push_bound = False
+
+    async def async_force_sync(self) -> None:
+        """手动同步：模仿厂商 App 冷启动时的会话流程。
+
+        面板/遥控改动不会主动上报时，云端属性快照会冻结；厂商 App 打开时
+        会重新建会话、重连长连接。这里手动走一遍同样流程，尽可能让云端
+        重新同步一次快照（是否生效取决于厂商云端行为）。
+        """
+        _LOGGER.info("手动同步开始：重建会话并重连长连接")
+        if self.api.has_login_credentials():
+            try:
+                if await self.api.async_auto_login():
+                    _LOGGER.info("手动同步：已重新登录并获取新会话")
+                else:
+                    _LOGGER.warning("手动同步：重新登录失败，继续使用当前会话")
+            except Exception as e:  # noqa: BLE001
+                _LOGGER.warning("手动同步：重新登录异常: %s", e)
+
+        try:
+            await self.hass.async_add_executor_job(self.async_stop_push)
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.debug("手动同步：断开长连接失败: %s", e)
+        self._push_setup_done = False
+        self._last_push_retry = 0.0
+        if self.push_enabled:
+            try:
+                await self.async_setup_push()
+            except Exception as e:  # noqa: BLE001
+                _LOGGER.warning("手动同步：重连长连接失败: %s", e)
+        if not self.push_bound:
+            # 没重新绑上则回到快速轮询兜底
+            self._apply_push_interval()
+
+        await self.async_refresh()
+        _LOGGER.info("手动同步完成")
 
     async def _async_refresh_extras(self) -> None:
         """低频刷新场景/定时/通知配置（30 分钟一次，失败不阻塞主刷新）"""
@@ -353,8 +393,15 @@ class SlacCoordinator(DataUpdateCoordinator):
                         props = await self.api.async_get_properties(iot_id)
                         if isinstance(props, dict):
                             parsed = {}
+                            times = {}
                             for key, val in props.items():
                                 if isinstance(val, dict) and "value" in val:
+                                    ts = val.get("time", val.get("timestamp"))
+                                    if ts is not None:
+                                        try:
+                                            times[key] = int(ts)
+                                        except (TypeError, ValueError):
+                                            pass
                                     try:
                                         inner = json.loads(val["value"])
                                         if isinstance(inner, dict):
@@ -366,6 +413,7 @@ class SlacCoordinator(DataUpdateCoordinator):
                                 else:
                                     parsed[key] = val
                             self.device_properties[iot_id] = parsed
+                            self.property_times[iot_id] = times
                     except Exception as e:
                         _LOGGER.warning("Failed to get properties: %s", e)
 

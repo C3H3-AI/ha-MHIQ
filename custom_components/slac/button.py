@@ -2,6 +2,7 @@
 
 - 每个云端场景一个“执行场景”按钮（/scene/fire）
 - 华为音箱配对码按钮（点击获取 /oauth/vcode vcode，见 entity 属性）
+- 「立即同步」按钮：重建会话、重连长连接并立即刷新
 - 场景列表由 coordinator 每 30 分钟低频刷新，也可在服务调用后触发刷新
 """
 import logging
@@ -28,6 +29,7 @@ async def async_setup_entry(
     coordinator: SlacCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities: list = []
 
+    entities.append(SlacForceSyncButton(coordinator))
     entities.append(SlacSpeakerCodeButton(coordinator))
     added_scene_ids: set[str] = set()
     for scene in coordinator.scenes or []:
@@ -63,6 +65,28 @@ async def async_setup_entry(
 
     if not coordinator.scenes:
         entry.async_on_unload(coordinator.async_add_listener(_add_late_scenes))
+
+
+class SlacForceSyncButton(CoordinatorEntity, ButtonEntity):
+    """手动触发一次完整同步：重建会话 + 重连长连接 + 立即刷新。"""
+
+    _attr_has_entity_name = False
+
+    def __init__(self, coordinator: SlacCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = "slac_force_sync"
+        self._attr_name = "立即同步"
+        self._attr_icon = "mdi:sync"
+        iot_id = coordinator.devices[0].get("iotId", "") if coordinator.devices else ""
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, iot_id)},
+        }
+
+    async def async_press(self) -> None:
+        try:
+            await self.coordinator.async_force_sync()
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.error("手动同步失败: %s", e)
 
 
 class SlacSceneButton(CoordinatorEntity, ButtonEntity):
